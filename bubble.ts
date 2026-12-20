@@ -4,9 +4,21 @@ import { type Listener, makeEmitter } from "./eventEmitter.ts";
 import { type Bubble, type BubbleStorage, update } from "./storage.ts";
 import { convert } from "./convert.ts";
 import { createDebug } from "./debug.ts";
-import { getPage } from "./deps/scrapbox-std.ts";
-import type { ProjectId, UnixTime } from "./deps/scrapbox.ts";
-import { isOk, unwrapOk } from "./deps/option-t.ts";
+import {
+  getLinks1hop,
+  getLinks2hop,
+  getPage,
+  getProjectLinks1hop,
+} from "./deps/scrapbox-std.ts";
+import type {
+  Page,
+  ProjectId,
+  ProjectRelatedPage,
+  RelatedPage,
+  UnixTime,
+} from "./deps/scrapbox.ts";
+import { createOk, isOk, unwrapOk } from "./deps/option-t.ts";
+import type { Result } from "./deps/option-t.ts";
 
 const logger = createDebug("ScrapBubble:bubble.ts");
 
@@ -93,36 +105,165 @@ const updateApiCache = async (
   const timeTag = `[${i}] Check update ${id}`;
   logger.time(timeTag);
   try {
-    const req = getPage.toRequest(project, title, {
-      followRename: true,
-      projects: [...watchList],
-    });
+    const maxAge = options?.maxAge ?? 60;
+    let page: Page | undefined;
+    let links1hop: readonly RelatedPage[] = [];
+    let links2hop: readonly RelatedPage[] = [];
+    let projectLinks1hop: readonly ProjectRelatedPage[] = [];
 
-    for await (
-      const [type, res] of cacheFirstFetch(req, {
-        ignoreSearch: true,
-        saveFailedResponse: true,
-      })
-    ) {
-      logger.debug(`[${i}]${type} ${id}`);
-      const result = await getPage.fromResponse(res);
-      // 更新があればeventを発行する
-      if (isOk(result)) {
-        const converted = convert(project, unwrapOk(result));
-        for (const [bubbleId, bubble] of converted) {
-          const prev = storage.get(bubbleId);
-          const updatedBubble = update(prev, bubble);
-          if (!updatedBubble) continue;
-          if (prev === updatedBubble) continue;
-          storage.set(bubbleId, updatedBubble);
-          emitter.dispatch(bubbleId, bubble);
+    const apply = () => {
+      if (!page) return;
+      const converted = convert(project, page, {
+        links1hop,
+        links2hop,
+        projectLinks1hop,
+      });
+      for (const [bubbleId, bubble] of converted) {
+        const prev = storage.get(bubbleId);
+        const updatedBubble = update(prev, bubble);
+        if (!updatedBubble) continue;
+        if (prev === updatedBubble) continue;
+        storage.set(bubbleId, updatedBubble);
+        emitter.dispatch(bubbleId, bubble);
+      }
+    };
+
+    const fetchPage = async () => {
+      const req = getPage.toRequest(project, title, { followRename: true });
+      for await (
+        const [type, res] of cacheFirstFetch(req, {
+          ignoreSearch: true,
+          saveFailedResponse: true,
+          ignoreFetch: options?.ignoreFetch,
+        })
+      ) {
+        logger.debug(`[${i}]${type} ${id}`);
+        const result = await getPage.fromResponse(res);
+        if (isOk(result)) {
+          page = unwrapOk(result);
+          apply();
+        }
+
+        if (options?.ignoreFetch === true) break;
+        // 有効期限が切れているなら、新しくデータをnetworkから取ってくる
+        if (type === "cache" && !isExpired(res, maxAge)) {
+          break;
         }
       }
+    };
 
-      if (options?.ignoreFetch === true) break;
-      // 有効期限が切れているなら、新しくデータをnetworkから取ってくる
-      if (type === "cache" && !isExpired(res, options?.maxAge ?? 60)) {
-        break;
+    const fetchRelated = async <T>(
+      endpoint: string,
+      makeRequest: (nextId: string | undefined) => Request,
+      fromResponse: (
+        res: Response,
+      ) => Promise<Result<PaginatedData<T>, unknown>>,
+      updateData: (pages: readonly T[]) => void,
+    ) => {
+      // 同じcursorの取得を繰り返さないようにする
+      const seen = new Set<string>();
+      const chunks: (readonly T[])[] = [];
+      let nextId: string | undefined;
+      for (let pageIndex = 0;; pageIndex++) {
+        const req = makeRequest(nextId);
+        let next: string | undefined;
+        for await (
+          const [type, res] of cacheFirstFetch(req, {
+            // cursor付きのrequestはqueryが異なるので、queryを無視せずにcacheを引く
+            ignoreSearch: nextId === undefined,
+            saveFailedResponse: true,
+            ignoreFetch: options?.ignoreFetch,
+          })
+        ) {
+          logger.debug(`[${i}]${type} ${endpoint} ${id}`);
+          const result = await fromResponse(res);
+          if (isOk(result)) {
+            const data = unwrapOk(result);
+            chunks[pageIndex] = data.pages;
+            updateData(chunks.flat());
+            apply();
+            next = data.pagination.hasNext && data.pagination.nextId != null
+              ? data.pagination.nextId
+              : undefined;
+          }
+
+          if (options?.ignoreFetch === true) break;
+          // 有効期限が切れているなら、新しくデータをnetworkから取ってくる
+          if (type === "cache" && !isExpired(res, maxAge)) {
+            break;
+          }
+        }
+        if (!next || seen.has(next)) break;
+        seen.add(next);
+        nextId = next;
+      }
+    };
+
+    const results = await Promise.allSettled([
+      fetchPage(),
+      fetchRelated(
+        "links1hop",
+        (nextId) =>
+          getLinks1hop.toRequest(project, title, {
+            followRename: true,
+            nextId,
+          }),
+        async (res) =>
+          toPaginatedData(
+            await getLinks1hop.fromResponse(res),
+            (data) => ({
+              pages: data.links1hop,
+              pagination: data.pagination,
+            }),
+          ),
+        (pages) => {
+          links1hop = pages;
+        },
+      ),
+      fetchRelated(
+        "links2hop",
+        (nextId) =>
+          getLinks2hop.toRequest(project, title, {
+            followRename: true,
+            nextId,
+          }),
+        async (res) =>
+          toPaginatedData(
+            await getLinks2hop.fromResponse(res),
+            (data) => ({
+              pages: data.links2hop,
+              pagination: data.pagination,
+            }),
+          ),
+        (pages) => {
+          links2hop = pages;
+        },
+      ),
+      fetchRelated(
+        "projectLinks1hop",
+        (nextId) =>
+          getProjectLinks1hop.toRequest(project, title, {
+            followRename: true,
+            projects: [...watchList],
+            nextId,
+          }),
+        async (res) =>
+          toPaginatedData(
+            await getProjectLinks1hop.fromResponse(res),
+            (data) => ({
+              pages: data.projectLinks1hop,
+              pagination: data.pagination,
+            }),
+          ),
+        (pages) => {
+          projectLinks1hop = pages;
+        },
+      ),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") {
+        // 想定外のエラーはログに出す
+        logger.error(result.reason);
       }
     }
   } catch (e: unknown) {
@@ -134,4 +275,20 @@ const updateApiCache = async (
     logger.timeEnd(timeTag);
     counter--;
   }
+};
+
+interface PaginatedData<T> {
+  pages: readonly T[];
+  pagination: {
+    hasNext: boolean;
+    nextId: string | null;
+  };
+}
+
+const toPaginatedData = <R, E, T>(
+  result: Result<R, E>,
+  extract: (data: R) => PaginatedData<T>,
+): Result<PaginatedData<T>, E> => {
+  if (!isOk(result)) return result;
+  return createOk(extract(unwrapOk(result)));
 };

@@ -1,11 +1,13 @@
 import { toTitleLc } from "./deps/scrapbox-std.ts";
 import type { Bubble, BubbleStorage } from "./storage.ts";
 import { fromId, type ID, toId } from "./id.ts";
-import type {
-  PageWithInfoboxDefinition,
-  PageWithoutInfoboxDefinition,
-  RelatedPage,
-} from "./deps/scrapbox.ts";
+import type { Page, ProjectRelatedPage, RelatedPage } from "./deps/scrapbox.ts";
+
+export interface RelatedPagesData {
+  links1hop?: readonly RelatedPage[];
+  links2hop?: readonly RelatedPage[];
+  projectLinks1hop?: readonly ProjectRelatedPage[];
+}
 
 /** APIから取得したページデータを、Bubble用に変換する
  *
@@ -16,7 +18,8 @@ import type {
  */
 export const convert = (
   project: string,
-  page: PageWithInfoboxDefinition | PageWithoutInfoboxDefinition,
+  page: Page,
+  relatedPages: RelatedPagesData = {},
 ): BubbleStorage => {
   const storage: BubbleStorage = new Map();
 
@@ -47,7 +50,7 @@ export const convert = (
   // 1 hop linksからカードを取り出す
   // 同時に`emptyPageIds`を作る
   const linksLc = page.links.map((link) => toTitleLc(link));
-  for (const card of page.relatedPages.links1hop) {
+  for (const card of relatedPages.links1hop ?? []) {
     if (card.linksLc.includes(titleLc)) {
       // 双方向リンク or 逆リンク
 
@@ -78,7 +81,7 @@ export const convert = (
 
   // external linksからカードを取り出す
   for (
-    const card of page.relatedPages.projectLinks1hop
+    const card of relatedPages.projectLinks1hop ?? []
   ) {
     const cardId = toId(card.projectName, card.titleLc);
     if (!projectLinksLc.includes(cardId)) {
@@ -97,7 +100,7 @@ export const convert = (
   pageBubble.isLinkedCorrect = true;
 
   // 2 hop linksからカードを取り出す
-  for (const card of page.relatedPages.links2hop) {
+  for (const card of relatedPages.links2hop ?? []) {
     for (const linkLc of card.linksLc) {
       // 逆リンクを作る
       // 重複はありえないので配列でいい
@@ -130,21 +133,7 @@ export const convert = (
  */
 const toBubble = (
   project: string,
-  page:
-    | PageWithInfoboxDefinition
-    | PageWithoutInfoboxDefinition
-    | Omit<
-      RelatedPage,
-      | "linksLc"
-      | "pageRank"
-      | "created"
-      | "descriptions"
-      | "infoboxResult"
-      | "infoboxDisableLinks"
-      | "charsCount"
-      | "lastAccessed"
-    >
-      & { descriptions?: string[] },
+  page: Page | RelatedPage | ProjectRelatedPage,
 ): Bubble => ({
   project,
   titleLc: "titleLc" in page ? page.titleLc : toTitleLc(page.title),
