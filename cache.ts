@@ -3,7 +3,7 @@ import { findLatestCache } from "./deps/scrapbox-std-browser.ts";
 import { makeThrottle } from "./throttle.ts";
 import { delay } from "./deps/async.ts";
 
-const cacheVersion = "0.6.5"; // release前に更新する
+const cacheVersion = "0.6.6"; // release前に更新する
 const cacheName = `ScrapBubble-${cacheVersion}`;
 const cache = await globalThis.caches.open(cacheName);
 
@@ -27,11 +27,18 @@ export interface CacheFirstFetchOptions extends CacheQueryOptions {
    * @default `false` (保存しない)
    */
   saveFailedResponse?: boolean;
+
+  /** cacheにあるresponseだけを返し、networkからの取得を行わないかどうか
+   *
+   * @default `false` (取得する)
+   */
+  ignoreFetch?: boolean;
 }
 
 /** cacheとnetworkから順番にresponseをとってくる
  *
- * networkからとってこなくていいときは、途中でiteratorをbreakすればfetchしない
+ * networkからとってこなくていいときは、途中でiteratorをbreakするか、
+ * `options.ignoreFetch`を`true`にするとfetchしない
  *
  * fetchは同時に3回までしかできないよう制限する
  *
@@ -47,6 +54,11 @@ export async function* cacheFirstFetch(
   const cachePromise =
     ((options?.saveFailedResponse ? cache.match(req) : undefined) ??
       findLatestCache(req, options)).then((res) => ["cache", res] as const);
+  if (options?.ignoreFetch) {
+    const [, cached] = await cachePromise;
+    if (cached) yield ["cache", cached];
+    return;
+  }
   {
     const timer = delay(1000).then(() => "timeout" as const);
     const first = await Promise.race([cachePromise, timer]);
@@ -62,11 +74,19 @@ export async function* cacheFirstFetch(
         await cache.put(req, res.clone());
       }
       yield ["network", res];
+      return;
     }
   }
 
   // 1秒経ってもcacheの読み込みが終わらないときは、fetchを走らせ始める
-  const networkPromise = throttle(() => fetch(req))
+  const networkPromise = throttle(async () => {
+    const res = await fetch(req);
+    if (!res.ok && options?.saveFailedResponse) {
+      // scrapbox.ioは失敗したresponseをcacheしないので、自前のcacheに格納しておく
+      await cache.put(req, res.clone());
+    }
+    return res;
+  })
     .then((res) => ["network", res] as const);
   const [type, res] = await Promise.race([cachePromise, networkPromise]);
 
